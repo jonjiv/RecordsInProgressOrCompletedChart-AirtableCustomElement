@@ -1,0 +1,1 @@
+This is an Airtable Interface extension that displays projects in progress over time by adding all the table rows that overlap on a certain day based on the start and end date for tht row.
