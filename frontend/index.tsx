@@ -3,8 +3,9 @@ import React, { useMemo, useState } from 'react';
 import { initializeBlock, useBase, useRecords, useCustomProperties } from '@airtable/blocks/interface/ui';
 import { FieldType, FieldConfig, Field } from '@airtable/blocks/interface/models';
 import {
-  LineChart,
+  ComposedChart,
   Line,
+  Bar,
   XAxis,
   YAxis,
   CartesianGrid,
@@ -47,6 +48,14 @@ function getCustomProperties(base: ReturnType<typeof useBase>) {
       defaultValue: defaultEndField,
     },
     {
+      key: 'completedDateField',
+      label: 'Completed date (for count bars)',
+      type: 'field' as const,
+      table,
+      shouldFieldBeAllowed: isDateField,
+      defaultValue: defaultEndField,
+    },
+    {
       key: 'title',
       label: 'Chart Title',
       type: 'string' as const,
@@ -60,6 +69,43 @@ interface DataPoint {
   timestamp: number;
   count: number;
   rollingAvg?: number;
+  completedCount?: number;
+}
+
+type CompletedInterval = 'day' | 'week' | 'month' | 'year';
+
+const COMPLETED_INTERVAL_OPTIONS: { value: CompletedInterval; label: string }[] = [
+  { value: 'day', label: 'Days' },
+  { value: 'week', label: 'Weeks' },
+  { value: 'month', label: 'Months' },
+  { value: 'year', label: 'Years' },
+];
+
+// Returns a stable key identifying the bucket a date falls into for the given interval.
+// The key is the ISO date (YYYY-MM-DD) of the bucket's anchor day so it can double as a
+// lookup against the daily data points on the chart's categorical X axis.
+function getBucketKey(date: Date, interval: CompletedInterval): string {
+  const d = new Date(date);
+  d.setHours(0, 0, 0, 0);
+  switch (interval) {
+    case 'week': {
+      // Anchor to the Monday of the week.
+      const dayOfWeek = d.getDay(); // 0 = Sun .. 6 = Sat
+      const daysSinceMonday = (dayOfWeek + 6) % 7;
+      d.setDate(d.getDate() - daysSinceMonday);
+      break;
+    }
+    case 'month':
+      d.setDate(1);
+      break;
+    case 'year':
+      d.setMonth(0, 1);
+      break;
+    case 'day':
+    default:
+      break;
+  }
+  return d.toISOString().split('T')[0] ?? '';
 }
 
 function ProjectsInProgressChart(): React.ReactElement {
@@ -68,6 +114,8 @@ function ProjectsInProgressChart(): React.ReactElement {
   const { customPropertyValueByKey, errorState } = useCustomProperties(getCustomProperties);
   const [isRollingAvgVisible, setIsRollingAvgVisible] = useState(false);
   const [rollingAverageDays, setRollingAverageDays] = useState(30);
+  const [isCompletedCountVisible, setIsCompletedCountVisible] = useState(false);
+  const [completedInterval, setCompletedInterval] = useState<CompletedInterval>('week');
   const [isDarkMode, setIsDarkMode] = useState(false);
   // The Brush's live range is tracked in a ref (updated on every drag tick) rather
   // than React state, so dragging does NOT re-render the chart. Re-rendering on each
@@ -107,6 +155,7 @@ function ProjectsInProgressChart(): React.ReactElement {
 
   const startDateField = customPropertyValueByKey?.startDateField as Field | undefined;
   const endDateField = customPropertyValueByKey?.endDateField as Field | undefined;
+  const completedDateField = customPropertyValueByKey?.completedDateField as Field | undefined;
   const chartTitle = (customPropertyValueByKey?.title as string) || 'Projects In Progress Over Time';
   const showRollingAverage = true;
 
@@ -120,22 +169,22 @@ function ProjectsInProgressChart(): React.ReactElement {
     }
 
     const projectRanges: { start: Date; end: Date }[] = [];
+    const completedDates: Date[] = [];
     let minDate: Date | null = null;
     let maxDate: Date | null = null;
 
+    const parseDateCell = (value: unknown): Date | null => {
+      if (!value) return null;
+      const dateStr = typeof value === 'string' ? value : (value as { date?: string }).date || String(value);
+      const parsed = new Date(dateStr);
+      return isNaN(parsed.getTime()) ? null : parsed;
+    };
+
     for (const record of records) {
-      const startValue = record.getCellValue(startDateField);
-      const endValue = record.getCellValue(endDateField);
+      const startDate = parseDateCell(record.getCellValue(startDateField));
+      const endDate = parseDateCell(record.getCellValue(endDateField));
 
-      if (!startValue || !endValue) continue;
-
-      const startDateStr = typeof startValue === 'string' ? startValue : (startValue as { date?: string }).date || String(startValue);
-      const endDateStr = typeof endValue === 'string' ? endValue : (endValue as { date?: string }).date || String(endValue);
-
-      const startDate = new Date(startDateStr);
-      const endDate = new Date(endDateStr);
-
-      if (isNaN(startDate.getTime()) || isNaN(endDate.getTime())) continue;
+      if (!startDate || !endDate) continue;
       if (endDate < startDate) continue;
 
       projectRanges.push({ start: startDate, end: endDate });
@@ -144,9 +193,33 @@ function ProjectsInProgressChart(): React.ReactElement {
       if (!maxDate || endDate > maxDate) maxDate = endDate;
     }
 
+    // Collect the completed dates for the count bars. These are counted independently of
+    // the in-progress ranges, and the chart's date domain is expanded to include them so
+    // every completion is visible on the same X axis.
+    if (completedDateField) {
+      for (const record of records) {
+        const completedDate = parseDateCell(record.getCellValue(completedDateField));
+        if (!completedDate) continue;
+        completedDates.push(completedDate);
+
+        if (!minDate || completedDate < minDate) minDate = completedDate;
+        if (!maxDate || completedDate > maxDate) maxDate = completedDate;
+      }
+    }
+
     if (!minDate || !maxDate || projectRanges.length === 0) {
       return [];
     }
+
+    // Tally completions into interval buckets keyed by the bucket's anchor day.
+    const completedCountByBucket = new Map<string, number>();
+    for (const completedDate of completedDates) {
+      const key = getBucketKey(completedDate, completedInterval);
+      completedCountByBucket.set(key, (completedCountByBucket.get(key) ?? 0) + 1);
+    }
+    // Track which buckets have already been placed so each bucket's total lands on the
+    // first day of that bucket within the data range (one bar per bucket).
+    const placedBuckets = new Set<string>();
 
     const data: DataPoint[] = [];
     const currentDate = new Date(minDate);
@@ -166,10 +239,23 @@ function ProjectsInProgressChart(): React.ReactElement {
         }
       }
 
+      const dateStr = currentDate.toISOString().split('T')[0] ?? '';
+
+      // Place each bucket's total completion count on the first day of the bucket that
+      // appears in the data range; all other days stay undefined so bars don't stack and
+      // the tooltip only shows a completion figure on the bucket's anchor day.
+      let completedCount: number | undefined;
+      const bucketKey = getBucketKey(currentDate, completedInterval);
+      if (completedCountByBucket.has(bucketKey) && !placedBuckets.has(bucketKey)) {
+        completedCount = completedCountByBucket.get(bucketKey);
+        placedBuckets.add(bucketKey);
+      }
+
       data.push({
-        date: currentDate.toISOString().split('T')[0] ?? '',
+        date: dateStr,
         timestamp: currentDate.getTime(),
         count,
+        completedCount,
       });
 
       currentDate.setDate(currentDate.getDate() + 1);
@@ -195,7 +281,7 @@ function ProjectsInProgressChart(): React.ReactElement {
     }
 
     return data;
-  }, [records, startDateField, endDateField, showRollingAverage, rollingAverageDays]);
+  }, [records, startDateField, endDateField, completedDateField, completedInterval, showRollingAverage, rollingAverageDays]);
 
   const timeBoundaries = useMemo(() => {
     if (chartData.length === 0) return [];
@@ -353,7 +439,7 @@ function ProjectsInProgressChart(): React.ReactElement {
       </div>
       <div className="flex-1 min-h-0">
         <ResponsiveContainer width="100%" height="100%">
-          <LineChart
+          <ComposedChart
             data={chartData}
             margin={{ top: 20, right: 30, left: 20, bottom: 35 }}
           >
@@ -424,10 +510,21 @@ function ProjectsInProgressChart(): React.ReactElement {
                 color: theme.axisStroke
               }}
               itemStyle={{ color: theme.textMain }}
-              formatter={(value: number, name: string) => [
-                name === 'rollingAvg' ? value.toFixed(1) : value,
-                name === 'rollingAvg' ? `${rollingAverageDays}-Day Avg` : 'Projects',
-              ]}
+              formatter={(value: number, name: string) => {
+                if (name === 'rollingAvg') {
+                  return [value.toFixed(1), `${rollingAverageDays}-Day Avg`];
+                }
+                if (name === 'completedCount') {
+                  const intervalLabel = {
+                    day: 'Daily',
+                    week: 'Weekly',
+                    month: 'Monthly',
+                    year: 'Yearly',
+                  }[completedInterval];
+                  return [value, `${intervalLabel} Completed`];
+                }
+                return [value, 'Projects'];
+              }}
               labelFormatter={(label: string) => {
                 const date = new Date(label);
                 return date.toLocaleDateString('en-US', {
@@ -456,6 +553,15 @@ function ProjectsInProgressChart(): React.ReactElement {
                 strokeDasharray="none"
               />
             ))}
+            {isCompletedCountVisible && (
+              <Bar
+                dataKey="completedCount"
+                fill="#16a34a"
+                fillOpacity={0.75}
+                name="completedCount"
+                isAnimationActive={false}
+              />
+            )}
             <Line
               type="monotone"
               dataKey="count"
@@ -490,7 +596,7 @@ function ProjectsInProgressChart(): React.ReactElement {
                 liveBrushRange.current = { startIndex: newRange.startIndex, endIndex: newRange.endIndex };
               }}
             />
-          </LineChart>
+          </ComposedChart>
         </ResponsiveContainer>
       </div>
       <div className={`mt-4 flex flex-wrap items-start gap-6 text-sm ${theme.textMuted}`}>
@@ -521,6 +627,31 @@ function ProjectsInProgressChart(): React.ReactElement {
             )}
           </div>
         )}
+        <div className="flex items-center gap-3">
+          <div
+            className={`flex items-center gap-2 cursor-pointer transition-opacity ${!isCompletedCountVisible ? 'opacity-50' : ''}`}
+            onClick={() => setIsCompletedCountVisible(!isCompletedCountVisible)}
+          >
+            <div className="w-3 h-3 bg-green-600 rounded-sm"></div>
+            <span>Completed Count</span>
+          </div>
+          <select
+            value={completedInterval}
+            onClick={(e) => e.stopPropagation()}
+            onChange={(e) => setCompletedInterval(e.target.value as CompletedInterval)}
+            className={`px-2 py-1 text-xs font-medium rounded border transition-colors cursor-pointer ${
+              isDarkMode
+                ? 'bg-gray-800 border-gray-600 text-gray-200'
+                : 'bg-white border-gray-300 text-gray-700'
+            }`}
+          >
+            {COMPLETED_INTERVAL_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </div>
         <div className="ml-auto">
           <button
             onClick={() => setIsDarkMode(!isDarkMode)}
