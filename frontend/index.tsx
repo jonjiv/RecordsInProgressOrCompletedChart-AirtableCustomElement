@@ -69,7 +69,13 @@ function ProjectsInProgressChart(): React.ReactElement {
   const [isRollingAvgVisible, setIsRollingAvgVisible] = useState(false);
   const [rollingAverageDays, setRollingAverageDays] = useState(30);
   const [isDarkMode, setIsDarkMode] = useState(false);
-  const [brushRange, setBrushRange] = useState<{startIndex?: number, endIndex?: number}>({});
+  // The Brush's live range is tracked in a ref (updated on every drag tick) rather
+  // than React state, so dragging does NOT re-render the chart. Re-rendering on each
+  // drag tick rebuilds every child with new inline props, which makes recharts bump
+  // its updateId and reset the Brush traveller mid-drag (the "1px per drag" bug).
+  // Preset buttons apply a range by bumping `brushKey`, which remounts the Brush.
+  const liveBrushRange = React.useRef<{ startIndex?: number; endIndex?: number }>({});
+  const [brushKey, setBrushKey] = useState(0);
 
   const theme = isDarkMode ? {
     bg: 'bg-gray-900',
@@ -272,6 +278,13 @@ function ProjectsInProgressChart(): React.ReactElement {
 
   const xTicks = timeBoundaries.map((b) => b.date);
 
+  const applyBrushRange = (startIndex: number, endIndex: number) => {
+    // Set the live range and remount the Brush (via key) so it adopts the preset.
+    // Deliberately avoids state that re-renders on every drag tick — see liveBrushRange.
+    liveBrushRange.current = { startIndex, endIndex };
+    setBrushKey((k) => k + 1);
+  };
+
   const handleRangeClick = (rangeType: string) => {
     if (chartData.length === 0) return;
     const lastIndex = chartData.length - 1;
@@ -295,7 +308,7 @@ function ProjectsInProgressChart(): React.ReactElement {
         targetDate.setFullYear(targetDate.getFullYear() - 1);
         break;
       case 'All':
-        setBrushRange({ startIndex: 0, endIndex: lastIndex });
+        applyBrushRange(0, lastIndex);
         return;
     }
 
@@ -303,7 +316,7 @@ function ProjectsInProgressChart(): React.ReactElement {
     let startIndex = chartData.findIndex(d => d.timestamp >= targetTime);
     if (startIndex === -1) startIndex = 0;
 
-    setBrushRange({ startIndex, endIndex: lastIndex });
+    applyBrushRange(startIndex, lastIndex);
   };
 
   React.useEffect(() => {
@@ -462,13 +475,20 @@ function ProjectsInProgressChart(): React.ReactElement {
               />
             )}
             <Brush
+              key={brushKey}
               dataKey="date"
               height={30}
               fill={theme.brushFill}
               stroke={theme.brushStroke}
               tickFormatter={formatBrushTick}
-              {...(brushRange.startIndex !== undefined ? { startIndex: brushRange.startIndex, endIndex: brushRange.endIndex } : {})}
-              onChange={(newRange: any) => setBrushRange({ startIndex: newRange.startIndex, endIndex: newRange.endIndex })}
+              startIndex={liveBrushRange.current.startIndex}
+              endIndex={liveBrushRange.current.endIndex}
+              onChange={(newRange: any) => {
+                // Track the drag position without triggering a re-render. Keeping this
+                // in sync with the chart's internal range prevents a snap-back when an
+                // unrelated re-render (e.g. dark-mode toggle) rebuilds the children.
+                liveBrushRange.current = { startIndex: newRange.startIndex, endIndex: newRange.endIndex };
+              }}
             />
           </LineChart>
         </ResponsiveContainer>
