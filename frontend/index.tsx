@@ -61,6 +61,30 @@ function getCustomProperties(base: ReturnType<typeof useBase>) {
       type: 'string' as const,
       defaultValue: 'Projects In Progress Over Time',
     },
+    {
+      key: 'yAxisLabel',
+      label: 'Y axis label',
+      type: 'string' as const,
+      defaultValue: 'Projects In Progress',
+    },
+    {
+      key: 'dailyCountLabel',
+      label: 'Daily count label',
+      type: 'string' as const,
+      defaultValue: 'Daily Count',
+    },
+    {
+      key: 'rollingAverageLabel',
+      label: 'Rolling average label',
+      type: 'string' as const,
+      defaultValue: 'Rolling Average',
+    },
+    {
+      key: 'completedCountLabel',
+      label: 'Completed count label',
+      type: 'string' as const,
+      defaultValue: 'Completed Count',
+    },
   ];
 }
 
@@ -70,6 +94,12 @@ interface DataPoint {
   count: number;
   rollingAvg?: number;
   completedCount?: number;
+  // Number of days in the completion bucket anchored on this day. Used to draw the bar
+  // at 50% of its time period's width on the categorical (daily) X axis.
+  completedSpanDays?: number;
+  // Set on every day that falls under a completion bar's drawn width (not just the anchor
+  // day) so the tooltip can report the bar's value anywhere along its hover width.
+  coveredCompletedCount?: number;
 }
 
 type CompletedInterval = 'day' | 'week' | 'month' | 'year';
@@ -108,10 +138,75 @@ function getBucketKey(date: Date, interval: CompletedInterval): string {
   return d.toISOString().split('T')[0] ?? '';
 }
 
+// Rounds a value up to a "nice" axis maximum (1, 2, 2.5, 5, 10 × a power of ten) with a
+// little headroom, so the Y axis sits just above the highest plotted value.
+function niceCeil(value: number): number {
+  if (value <= 0) return 1;
+  const withHeadroom = value * 1.05;
+  const magnitude = Math.pow(10, Math.floor(Math.log10(withHeadroom)));
+  const normalized = withHeadroom / magnitude;
+  let niceNormalized;
+  if (normalized <= 1) niceNormalized = 1;
+  else if (normalized <= 2) niceNormalized = 2;
+  else if (normalized <= 2.5) niceNormalized = 2.5;
+  else if (normalized <= 5) niceNormalized = 5;
+  else niceNormalized = 10;
+  return niceNormalized * magnitude;
+}
+
+// Number of calendar days spanned by the bucket that `date` falls into. Months and years
+// vary in length, so the span is computed from the actual period rather than assumed.
+function getIntervalSpanDays(date: Date, interval: CompletedInterval): number {
+  switch (interval) {
+    case 'week':
+      return 7;
+    case 'month':
+      return new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate();
+    case 'year': {
+      const year = date.getFullYear();
+      const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+      return isLeap ? 366 : 365;
+    }
+    case 'day':
+    default:
+      return 1;
+  }
+}
+
+// Custom bar renderer that sizes each completion bar to 50% of its time period's width.
+// The X axis is categorical with one band per day, so with barCategoryGap={0} the `width`
+// recharts hands us equals the pixel width of a single day; multiplying by the bucket's
+// span (in days) recovers the period width, and half of that is drawn centered in the period.
+interface CompletedBarShapeProps {
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  fill?: string;
+  payload?: DataPoint;
+}
+
+function CompletedBarShape(props: CompletedBarShapeProps): React.ReactElement | null {
+  const { x = 0, y = 0, width = 0, height = 0, fill, payload } = props;
+  if (!payload || payload.completedCount == null) return null;
+
+  const pixelsPerDay = width; // one categorical band == one day (barCategoryGap is 0)
+  const spanDays = payload.completedSpanDays ?? 1;
+  const periodWidth = spanDays * pixelsPerDay;
+  const barWidth = Math.max(1, periodWidth * 0.5);
+  // Center the bar on the anchor day, which is the period's mark on the X axis (e.g. the
+  // Jan 1 "2026" tick), so the bar sits centered under that label.
+  const anchorCenter = x + pixelsPerDay / 2;
+  const left = anchorCenter - barWidth / 2;
+
+  return <rect x={left} y={y} width={barWidth} height={height} fill={fill} fillOpacity={0.75} />;
+}
+
 function ProjectsInProgressChart(): React.ReactElement {
   const base = useBase();
   const table = base.tables[0];
   const { customPropertyValueByKey, errorState } = useCustomProperties(getCustomProperties);
+  const [isDailyCountVisible, setIsDailyCountVisible] = useState(true);
   const [isRollingAvgVisible, setIsRollingAvgVisible] = useState(false);
   const [rollingAverageDays, setRollingAverageDays] = useState(30);
   const [isCompletedCountVisible, setIsCompletedCountVisible] = useState(false);
@@ -157,6 +252,10 @@ function ProjectsInProgressChart(): React.ReactElement {
   const endDateField = customPropertyValueByKey?.endDateField as Field | undefined;
   const completedDateField = customPropertyValueByKey?.completedDateField as Field | undefined;
   const chartTitle = (customPropertyValueByKey?.title as string) || 'Projects In Progress Over Time';
+  const yAxisLabel = (customPropertyValueByKey?.yAxisLabel as string) || 'Projects In Progress';
+  const dailyCountLabel = (customPropertyValueByKey?.dailyCountLabel as string) || 'Daily Count';
+  const rollingAverageLabel = (customPropertyValueByKey?.rollingAverageLabel as string) || 'Rolling Average';
+  const completedCountLabel = (customPropertyValueByKey?.completedCountLabel as string) || 'Completed Count';
   const showRollingAverage = true;
 
   const prevDataLength = React.useRef(0);
@@ -220,6 +319,9 @@ function ProjectsInProgressChart(): React.ReactElement {
     // Track which buckets have already been placed so each bucket's total lands on the
     // first day of that bucket within the data range (one bar per bucket).
     const placedBuckets = new Set<string>();
+    // Anchor day indices for each placed bucket, used to spread the bar's value across the
+    // days its drawn width covers (for the tooltip).
+    const barAnchors: { index: number; count: number; spanDays: number }[] = [];
 
     const data: DataPoint[] = [];
     const currentDate = new Date(minDate);
@@ -243,12 +345,15 @@ function ProjectsInProgressChart(): React.ReactElement {
 
       // Place each bucket's total completion count on the first day of the bucket that
       // appears in the data range; all other days stay undefined so bars don't stack and
-      // the tooltip only shows a completion figure on the bucket's anchor day.
+      // only one bar is drawn per bucket.
       let completedCount: number | undefined;
+      let completedSpanDays: number | undefined;
       const bucketKey = getBucketKey(currentDate, completedInterval);
       if (completedCountByBucket.has(bucketKey) && !placedBuckets.has(bucketKey)) {
         completedCount = completedCountByBucket.get(bucketKey);
+        completedSpanDays = getIntervalSpanDays(currentDate, completedInterval);
         placedBuckets.add(bucketKey);
+        barAnchors.push({ index: data.length, count: completedCount ?? 0, spanDays: completedSpanDays });
       }
 
       data.push({
@@ -256,9 +361,26 @@ function ProjectsInProgressChart(): React.ReactElement {
         timestamp: currentDate.getTime(),
         count,
         completedCount,
+        completedSpanDays,
       });
 
       currentDate.setDate(currentDate.getDate() + 1);
+    }
+
+    // Spread each bar's value across the days its drawn width covers. The bar is 50% of the
+    // period wide and centered on the anchor day, so it covers 0.25 * spanDays on each side.
+    // This lets the tooltip report the bar's value anywhere along its hover width, matching
+    // what's drawn on screen.
+    for (const anchor of barAnchors) {
+      const halfCoverDays = Math.round(0.25 * anchor.spanDays);
+      const startIdx = Math.max(0, anchor.index - halfCoverDays);
+      const endIdx = Math.min(data.length - 1, anchor.index + halfCoverDays);
+      for (let i = startIdx; i <= endIdx; i++) {
+        const point = data[i];
+        if (point) {
+          point.coveredCompletedCount = anchor.count;
+        }
+      }
     }
 
     if (showRollingAverage && rollingAverageDays > 1) {
@@ -315,6 +437,23 @@ function ProjectsInProgressChart(): React.ReactElement {
   const yearBoundaries = useMemo(() => {
     return timeBoundaries.filter((b) => b.isYear);
   }, [timeBoundaries]);
+
+  // Fit the Y axis to only the series that are currently toggled on. The daily-count line
+  // stays mounted (hidden) for tooltip activation, so recharts' auto-domain would otherwise
+  // keep sizing the axis to its values even when it's disabled.
+  const yAxisMax = useMemo(() => {
+    let max = 0;
+    for (const point of chartData) {
+      if (isDailyCountVisible) max = Math.max(max, point.count);
+      if (showRollingAverage && isRollingAvgVisible && point.rollingAvg != null) {
+        max = Math.max(max, point.rollingAvg);
+      }
+      if (isCompletedCountVisible && point.completedCount != null) {
+        max = Math.max(max, point.completedCount);
+      }
+    }
+    return niceCeil(max);
+  }, [chartData, isDailyCountVisible, isRollingAvgVisible, isCompletedCountVisible, showRollingAverage]);
 
   if (errorState) {
     return (
@@ -415,6 +554,55 @@ function ProjectsInProgressChart(): React.ReactElement {
     prevDataLength.current = chartData.length;
   }, [chartData.length]);
 
+  const intervalCompletedLabel = {
+    day: 'Daily',
+    week: 'Weekly',
+    month: 'Monthly',
+    year: 'Yearly',
+  }[completedInterval];
+
+  // Custom tooltip so the completion bar's value shows anywhere along its hover width
+  // (via coveredCompletedCount), not only on the bucket's anchor day.
+  const renderTooltipContent = ({ active, payload }: { active?: boolean; payload?: { payload?: DataPoint }[] }) => {
+    if (!active || !payload || payload.length === 0) return null;
+    const point = payload[0]?.payload;
+    if (!point) return null;
+
+    const dateLabel = new Date(point.date).toLocaleDateString('en-US', {
+      weekday: 'short',
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    });
+
+    return (
+      <div
+        style={{
+          backgroundColor: theme.tooltipBg,
+          border: `1px solid ${theme.tooltipBorder}`,
+          borderRadius: '6px',
+          fontSize: '12px',
+          color: theme.axisStroke,
+          padding: '8px 10px',
+          lineHeight: 1.5,
+        }}
+      >
+        <div style={{ marginBottom: 4, color: theme.axisStroke }}>{dateLabel}</div>
+        {isDailyCountVisible && <div style={{ color: '#166ee1' }}>Projects: {point.count}</div>}
+        {showRollingAverage && isRollingAvgVisible && point.rollingAvg != null && (
+          <div style={{ color: '#dc043b' }}>
+            {rollingAverageDays}-Day Avg: {point.rollingAvg.toFixed(1)}
+          </div>
+        )}
+        {isCompletedCountVisible && point.coveredCompletedCount != null && (
+          <div style={{ color: '#16a34a' }}>
+            {intervalCompletedLabel} Completed: {point.coveredCompletedCount}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className={`w-full h-full ${theme.bg} p-4 flex flex-col transition-colors duration-300`}>
       <div className="mb-4">
@@ -442,6 +630,7 @@ function ProjectsInProgressChart(): React.ReactElement {
           <ComposedChart
             data={chartData}
             margin={{ top: 20, right: 30, left: 20, bottom: 35 }}
+            barCategoryGap={0}
           >
             <CartesianGrid vertical={false} strokeDasharray="3 3" stroke={theme.gridStroke} />
             <XAxis
@@ -491,50 +680,23 @@ function ProjectsInProgressChart(): React.ReactElement {
               }}
             />
             <YAxis
+              domain={[0, yAxisMax]}
+              // Honor the computed domain exactly. Without this, recharts expands the domain
+              // to fit the always-mounted (but hidden) daily-count line, pushing the axis max
+              // far above the visible series and shrinking the completed bars.
+              allowDataOverflow={true}
+              allowDecimals={false}
               tick={{ fontSize: 12, fill: theme.axisStroke }}
               tickLine={{ stroke: theme.axisStroke }}
               axisLine={{ stroke: theme.axisLine }}
               label={{
-                value: 'Projects In Progress',
+                value: yAxisLabel,
                 angle: -90,
                 position: 'insideLeft',
                 style: { textAnchor: 'middle', fill: theme.axisStroke, fontSize: 12 },
               }}
             />
-            <Tooltip
-              contentStyle={{
-                backgroundColor: theme.tooltipBg,
-                border: `1px solid ${theme.tooltipBorder}`,
-                borderRadius: '6px',
-                fontSize: '12px',
-                color: theme.axisStroke
-              }}
-              itemStyle={{ color: theme.textMain }}
-              formatter={(value: number, name: string) => {
-                if (name === 'rollingAvg') {
-                  return [value.toFixed(1), `${rollingAverageDays}-Day Avg`];
-                }
-                if (name === 'completedCount') {
-                  const intervalLabel = {
-                    day: 'Daily',
-                    week: 'Weekly',
-                    month: 'Monthly',
-                    year: 'Yearly',
-                  }[completedInterval];
-                  return [value, `${intervalLabel} Completed`];
-                }
-                return [value, 'Projects'];
-              }}
-              labelFormatter={(label: string) => {
-                const date = new Date(label);
-                return date.toLocaleDateString('en-US', {
-                  weekday: 'short',
-                  year: 'numeric',
-                  month: 'short',
-                  day: 'numeric',
-                });
-              }}
-            />
+            <Tooltip content={renderTooltipContent} />
             {timeBoundaries.filter(b => !b.isYear).map((boundary) => (
               <ReferenceLine
                 key={boundary.date}
@@ -557,17 +719,23 @@ function ProjectsInProgressChart(): React.ReactElement {
               <Bar
                 dataKey="completedCount"
                 fill="#16a34a"
-                fillOpacity={0.75}
                 name="completedCount"
+                shape={<CompletedBarShape />}
                 isAnimationActive={false}
               />
             )}
+            {/* Always mounted so the shared tooltip activates on every day (this series has
+                a value for each day). When the daily count is toggled off we hide it
+                visually via strokeOpacity rather than unmounting it, otherwise the tooltip
+                would only fire on the completion bars' anchor days. */}
             <Line
               type="monotone"
               dataKey="count"
               stroke="#166ee1"
+              strokeOpacity={isDailyCountVisible ? 1 : 0}
               strokeWidth={1.5}
               dot={false}
+              activeDot={isDailyCountVisible}
               name="count"
             />
             {showRollingAverage && isRollingAvgVisible && (
@@ -600,9 +768,12 @@ function ProjectsInProgressChart(): React.ReactElement {
         </ResponsiveContainer>
       </div>
       <div className={`mt-4 flex flex-wrap items-start gap-6 text-sm ${theme.textMuted}`}>
-        <div className="flex items-center gap-2">
+        <div
+          className={`flex items-center gap-2 cursor-pointer transition-opacity ${!isDailyCountVisible ? 'opacity-50' : ''}`}
+          onClick={() => setIsDailyCountVisible(!isDailyCountVisible)}
+        >
           <div className="w-4 h-0.5 bg-blue-500"></div>
-          <span>Daily Count</span>
+          <span>{dailyCountLabel}</span>
         </div>
         {showRollingAverage && (
           <div className="flex flex-col gap-2">
@@ -611,7 +782,7 @@ function ProjectsInProgressChart(): React.ReactElement {
               onClick={() => setIsRollingAvgVisible(!isRollingAvgVisible)}
             >
               <div className="w-4 h-0.5 bg-red-500"></div>
-              <span>{rollingAverageDays}-Day Rolling Average</span>
+              <span>{rollingAverageDays}-Day {rollingAverageLabel}</span>
             </div>
             {isRollingAvgVisible && (
               <div className="flex items-center gap-2 ml-6">
@@ -633,7 +804,7 @@ function ProjectsInProgressChart(): React.ReactElement {
             onClick={() => setIsCompletedCountVisible(!isCompletedCountVisible)}
           >
             <div className="w-3 h-3 bg-green-600 rounded-sm"></div>
-            <span>Completed Count</span>
+            <span>{completedCountLabel}</span>
           </div>
           <select
             value={completedInterval}
@@ -655,13 +826,33 @@ function ProjectsInProgressChart(): React.ReactElement {
         <div className="ml-auto">
           <button
             onClick={() => setIsDarkMode(!isDarkMode)}
-            className={`px-3 py-1.5 rounded text-xs font-medium transition-colors ${
-              isDarkMode 
-                ? 'bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-600' 
-                : 'bg-gray-100 hover:bg-gray-200 text-gray-800 border border-gray-300'
+            aria-label={isDarkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+            title={isDarkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+            className={`p-1.5 rounded transition-colors ${
+              isDarkMode
+                ? 'text-gray-200 hover:bg-gray-800'
+                : 'text-gray-800 hover:bg-gray-100'
             }`}
           >
-            {isDarkMode ? '☀️ Light Mode' : '🌙 Dark Mode'}
+            {isDarkMode ? (
+              // Sun
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <circle cx="12" cy="12" r="4" />
+                <line x1="12" y1="2" x2="12" y2="4" />
+                <line x1="12" y1="20" x2="12" y2="22" />
+                <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
+                <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
+                <line x1="2" y1="12" x2="4" y2="12" />
+                <line x1="20" y1="12" x2="22" y2="12" />
+                <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
+                <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
+              </svg>
+            ) : (
+              // Moon
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+              </svg>
+            )}
           </button>
         </div>
       </div>
