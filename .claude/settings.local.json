@@ -4,7 +4,8 @@
       "Bash(npm install *)",
       "Bash(node -p \"require\\('./node_modules/recharts/package.json'\\).version\")",
       "Bash(npm run *)",
-      "Bash(npx tsc *)"
+      "Bash(npx tsc *)",
+      "Bash(npx eslint *)"
     ]
   }
 }
